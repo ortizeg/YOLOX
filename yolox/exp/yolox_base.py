@@ -130,8 +130,13 @@ class Exp(BaseExp):
     infer_o2o = 1  # A: eval/inference from the o2o branch (0: the o2m branch, with NMS)
     progloss = (0.8, 0.2, 0.1, 0.9)  # A: (o2m, o2o) loss weights at the start, then at the end of training
     obj_rel_target = 0  # ranking: objectness target = IoU / best IoU of the gt's positives (instead of 1)
+    tal = 0  # task-aligned assignment (TOOD) instead of SimOTA; tiny_px > 0 widens tiny gts' candidate region
+    tal_topk = 13
+    tal_alpha = 1.0
+    tal_beta = 6.0
+    tal_joint = 0  # with tal: one joint score (obj * cls) trained against the alignment target
     HEAD_OPTIONS = ("tiny_px", "tiny_min_k", "soft_cls_cost", "qfl_cls", "qfl_beta", "infer_o2o", "progloss",
-                    "obj_rel_target")
+                    "obj_rel_target", "tal", "tal_topk", "tal_alpha", "tal_beta", "tal_joint")
 
     def configure_head(self, head):
         """Copy the head options onto any head that has them (exps build their own heads; the trainer calls this)."""

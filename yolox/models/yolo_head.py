@@ -161,6 +161,18 @@ class YOLOXHead(nn.Module):
         self.progloss = (0.8, 0.2, 0.1, 0.9)  # (o2m, o2o) loss weights at the start, then at the end of training
         self.progress = 0.0  # training progress in [0, 1], set by the trainer every iteration
         self.infer_o2o = True  # eval/inference output from the o2o branch (False: o2m, which needs NMS)
+        # TAL: task-aligned assignment (TOOD, arXiv 2108.07755) instead of SimOTA. Candidates = anchor points whose
+        # centre lies inside the gt box (with tiny_px > 0, gts smaller than tiny_px get a tiny_px-wide region);
+        # positives = the tal_topk candidates with the largest t = s^alpha * IoU^beta, s = the detector's own score
+        # for the gt class (obj * cls); an anchor claimed by several gts keeps the one it overlaps most.
+        self.tal = False
+        self.tal_topk = 13
+        self.tal_alpha = 1.0
+        self.tal_beta = 6.0
+        # TAL joint score: train the score YOLOX ranks by (q = obj * cls) with BCE against TOOD's normalised
+        # alignment target t_hat (per gt: t * max IoU / max t over its positives) on every anchor and class, in place
+        # of the separate objectness (target 1) and class (target IoU) losses. Inference is unchanged (obj * cls).
+        self.tal_joint = False
 
     def initialize_biases(self, prior_prob):
         for conv in self.cls_preds:
@@ -435,12 +447,22 @@ class YOLOXHead(nn.Module):
             pred = torch.where(fg4, bbox_preds.reshape(-1, 4), unit.to(bbox_preds.dtype))
             tgt = torch.where(fg4, reg_targets, unit)
             loss_iou = (self.iou_loss(pred, tgt) * fgf).sum() / nfg
-            loss_obj = (self.bcewithlog_loss(obj_preds.reshape(-1, 1), obj_targets)).sum() / nfg
             cls_logits = cls_preds.reshape(-1, self.num_classes)
-            loss_cls = self.bcewithlog_loss(cls_logits, cls_targets)
-            if self.qfl_cls:  # E: quality focal loss, BCE * |t - sigmoid(logit)|^beta (GFL, arXiv 2006.04388)
-                loss_cls = loss_cls * (cls_targets - cls_logits.float().sigmoid()).abs().pow(self.qfl_beta)
-            loss_cls = (loss_cls * fgf[:, None]).sum() / nfg
+            if self.tal and self.tal_joint:
+                # joint score q = sigmoid(obj) * sigmoid(cls) vs the alignment target (0 on every negative), BCE in
+                # log space on every anchor and class; replaces the objectness and class losses
+                with torch.amp.autocast("cuda", enabled=False):
+                    logq = F.logsigmoid(obj_preds.reshape(-1, 1).float()) + F.logsigmoid(cls_logits.float())
+                    log1mq = torch.log1p(-logq.exp().clamp(max=1.0 - 1e-6))
+                    tq = cls_targets.float()
+                    loss_cls = -(tq * logq.clamp(min=-100) + (1.0 - tq) * log1mq).sum() / nfg
+                loss_obj = loss_cls.new_zeros(())
+            else:
+                loss_obj = (self.bcewithlog_loss(obj_preds.reshape(-1, 1), obj_targets)).sum() / nfg
+                loss_cls = self.bcewithlog_loss(cls_logits, cls_targets)
+                if self.qfl_cls:  # E: quality focal loss, BCE * |t - sigmoid(logit)|^beta (GFL, arXiv 2006.04388)
+                    loss_cls = loss_cls * (cls_targets - cls_logits.float().sigmoid()).abs().pow(self.qfl_beta)
+                loss_cls = (loss_cls * fgf[:, None]).sum() / nfg
             if self.use_l1:
                 opred = origin_preds.reshape(-1, 4)
                 loss_l1 = (self.l1_loss(opred, torch.where(fg4, l1_targets, opred.detach()))
@@ -517,6 +539,9 @@ class YOLOXHead(nn.Module):
         area_i = torch.prod(br - tl, -1) * en
         ious = area_i / (area_a + area_b - area_i)  # [B, G, A]
         del tl, br, en, area_i, area_a, area_b
+        if self.tal:
+            return self._tal_targets(ious, valid, gt_boxes, gt_classes, xc, yc, obj_preds, cls_preds, bbox_preds,
+                                     strides, x_shifts, y_shifts, dtype, num_gts, one_to_one)
         keep = cand[:, None, :] & valid[..., None]
         ious = torch.where(keep, ious, ious.new_zeros(()))
         tiny = None
@@ -573,6 +598,54 @@ class YOLOXHead(nn.Module):
         matching.scatter_(2, pos, rank_ok.to(torch.uint8))
         return self._targets_from_matching(matching, cost, ious, gt_boxes, gt_classes, bbox_preds, strides,
                                            x_shifts, y_shifts, dtype, num_gts)
+
+    def _tal_targets(self, ious, valid, gt_boxes, gt_classes, xc, yc, obj_preds, cls_preds, bbox_preds, strides,
+                     x_shifts, y_shifts, dtype, num_gts, one_to_one):
+        """Task-aligned assignment for the whole batch (see ``self.tal``). ``ious``: [B, G, A] unmasked pairwise IoU
+        of every gt with every predicted box. One positive per gt (the largest t) when ``one_to_one``."""
+        B, G, A = ious.shape
+        C = self.num_classes
+        dev = ious.device
+        half = gt_boxes[..., 2:4] / 2  # [B, G, 2]
+        if self.tiny_px > 0:  # STAL-style: tiny gts get a candidate region at least tiny_px wide
+            half = half.clamp(min=self.tiny_px / 2)
+        dx = (xc - gt_boxes[..., 0:1]).abs()  # [B, G, A]
+        dy = (yc - gt_boxes[..., 1:2]).abs()
+        inside = (dx < half[..., 0:1]) & (dy < half[..., 1:2]) & valid[..., None]  # [B, G, A]
+        del dx, dy
+        with torch.amp.autocast("cuda", enabled=False):
+            gcls = gt_classes.to(torch.int64).clamp(0, C - 1)  # [B, G]
+            s_all = cls_preds.float().sigmoid() * obj_preds.float().sigmoid()  # [B, A, C]
+            s = torch.gather(s_all.permute(0, 2, 1), 1, gcls[..., None].expand(B, G, A))  # [B, G, A]
+            del s_all
+            u = ious.float().clamp(min=0.0)
+            t = s.pow(self.tal_alpha) * u.pow(self.tal_beta)
+            t = torch.where(inside, t, t.new_zeros(()))
+            del s
+            k = 1 if one_to_one else min(int(self.tal_topk), A)
+            # rank candidates by t; non-candidates sort below every candidate (t >= 0 for candidates)
+            _, pos = torch.topk(torch.where(inside, t, t.new_full((), -1.0)), k, dim=2)  # [B, G, k]
+            ok = torch.gather(inside, 2, pos)  # fewer than k candidates -> the extra picks are dropped
+            matching = torch.zeros((B, G, A), dtype=torch.uint8, device=dev)
+            matching.scatter_(2, pos, ok.to(torch.uint8))
+            # an anchor claimed by several gts keeps the gt it overlaps most (cost = -IoU over its claimants)
+            cost = torch.where(matching.bool(), -u, u.new_full((), float("inf")))
+            claims = matching.sum(1)  # [B, A]
+            best = F.one_hot(cost.argmin(dim=1), G).permute(0, 2, 1).to(torch.uint8)
+            matching = torch.where((claims > 1)[:, None, :], best, matching)
+            # normalised alignment target (TOOD): per gt, t * (max IoU) / (max t) over the gt's positives
+            m = matching.bool()
+            t_pos = torch.where(m, t, t.new_zeros(()))
+            u_pos = torch.where(m, u, u.new_zeros(()))
+            t_hat = t_pos * (u_pos.amax(2, keepdim=True) / t_pos.amax(2, keepdim=True).clamp(min=1e-12))
+            t_hat = t_hat.sum(1)  # [B, A], each positive anchor has exactly one gt now
+        out = list(self._targets_from_matching(matching, cost, ious, gt_boxes, gt_classes, bbox_preds, strides,
+                                               x_shifts, y_shifts, dtype, num_gts))
+        if self.tal_joint:  # class targets carry the alignment quality instead of the IoU
+            fg = matching.sum(1) > 0
+            onehot = F.one_hot(torch.gather(gcls, 1, matching.argmax(dim=1)), C)  # [B, A, C]
+            out[0] = (onehot * (t_hat * fg).unsqueeze(-1)).reshape(B * A, C).to(out[0].dtype)
+        return tuple(out)
 
     def _targets_from_matching(self, matching, cost, ious, gt_boxes, gt_classes, bbox_preds, strides, x_shifts,
                                y_shifts, dtype, num_gts):
