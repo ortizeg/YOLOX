@@ -5,7 +5,7 @@ test_head_reference.py); here each option on its own:
 - soft_class_cost (E) equals a brute-force per-class BCE(p, one_hot * IoU) * |t - p|^2
 - soft_cls_cost (E) routes the class cost through soft_class_cost, and training stays finite
 - qfl_cls (E) gives loss_cls = sum over positives of BCE(logit, t) * |t - sigmoid(logit)|^beta / num_fg; with
-  qfl_norm the focal weights are rescaled to mean 1 over the positives' class entries (base loss scale)
+  qfl_norm QFL is rescaled so its value equals the plain BCE class loss (base loss scale)
 - tiny_px (C) gives tiny gts at least tiny_min_k positives, never a non-candidate, and leaves other gts alone
 """
 
@@ -124,11 +124,14 @@ def test_qfl_cls_loss(beta, norm):
     cls_t, fg, num_fg = got["out"][0], got["out"][3], got["out"][5]
     logit = seen["cls"]
     m = (cls_t - logit.sigmoid()).abs() ** beta
-    if norm:  # qfl_norm: focal weights rescaled to mean 1 over the positives' class entries
-        m = m / m[fg].mean()
-    per = F.binary_cross_entropy_with_logits(logit, cls_t, reduction="none") * m
-    expect = (per * fg[:, None].float()).sum() / num_fg.clamp(min=1).float()
+    bce = F.binary_cross_entropy_with_logits(logit, cls_t, reduction="none")
+    if norm:  # qfl_norm: QFL rescaled so its value equals the plain BCE class loss
+        m = m * (bce[fg].sum() / (bce * m)[fg].sum())
+    expect = (bce * m * fg[:, None].float()).sum() / num_fg.clamp(min=1).float()
     torch.testing.assert_close(out[3], expect, rtol=1e-5, atol=1e-7)
+    if norm:  # same value as base's (unweighted) class loss
+        torch.testing.assert_close(out[3], (bce * fg[:, None].float()).sum() / num_fg.clamp(min=1).float(),
+                                   rtol=1e-5, atol=1e-7)
 
 
 def test_tiny_rule():

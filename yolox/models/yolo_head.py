@@ -152,7 +152,7 @@ class YOLOXHead(nn.Module):
         self.soft_cls_cost = False  # E: SimOTA class cost against the IoU-scaled target, weighted by |t - p|^2
         self.qfl_cls = False  # E: class loss = quality focal loss on the IoU-scaled target
         self.qfl_beta = 2.0
-        self.qfl_norm = False  # E: rescale QFL's focal weights to mean 1 over positives (keeps base's loss scale)
+        self.qfl_norm = False  # E: rescale QFL so its value equals the plain BCE class loss (base's loss scale)
         # ranking: objectness target = IoU / best IoU among the same gt's positives (one positive per gt gets 1),
         # instead of 1 for every positive, so objectness learns to prefer the best-placed helper
         self.obj_rel_target = False
@@ -471,8 +471,9 @@ class YOLOXHead(nn.Module):
                 loss_cls = self.bcewithlog_loss(cls_logits, cls_targets)
                 if self.qfl_cls:  # E: quality focal loss, BCE * |t - sigmoid(logit)|^beta (GFL, arXiv 2006.04388)
                     m = (cls_targets - cls_logits.float().sigmoid()).abs().pow(self.qfl_beta)
-                    if self.qfl_norm:  # rescale the focal weights to mean 1 over the positives' entries (base scale)
-                        m = m / ((m.detach() * fgf[:, None]).sum() / (nfg * self.num_classes)).clamp(min=1e-12)
+                    if self.qfl_norm:  # rescale so the loss value equals plain BCE's (base scale), QFL's weighting kept
+                        bce = (loss_cls.detach().float() * fgf[:, None]).sum()
+                        m = m * (bce / (loss_cls.detach().float() * m.detach() * fgf[:, None]).sum().clamp(min=1e-12))
                     loss_cls = loss_cls * m
                 loss_cls = (loss_cls * fgf[:, None]).sum() / nfg
             if self.use_l1:
