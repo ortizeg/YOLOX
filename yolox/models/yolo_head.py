@@ -173,6 +173,9 @@ class YOLOXHead(nn.Module):
         # alignment target t_hat (per gt: t * max IoU / max t over its positives) on every anchor and class, in place
         # of the separate objectness (target 1) and class (target IoU) losses. Inference is unchanged (obj * cls).
         self.tal_joint = False
+        # TAL weighted (TOOD-style, with tal_joint): each positive's box (IoU, L1) loss weighted by its t_hat, and the
+        # box and joint-score losses normalised by sum(t_hat) instead of the number of positives
+        self.tal_weighted = False
 
     def initialize_biases(self, prior_prob):
         for conv in self.cls_preds:
@@ -446,7 +449,12 @@ class YOLOXHead(nn.Module):
             unit = reg_targets.new_ones(())
             pred = torch.where(fg4, bbox_preds.reshape(-1, 4), unit.to(bbox_preds.dtype))
             tgt = torch.where(fg4, reg_targets, unit)
-            loss_iou = (self.iou_loss(pred, tgt) * fgf).sum() / nfg
+            # per-positive box weights and the normaliser: 1 and num_fg, or (tal_weighted) t_hat and sum(t_hat)
+            wbox, norm = fgf, nfg
+            if self.tal and self.tal_joint and self.tal_weighted:
+                wbox = cls_targets.sum(-1).to(fgf.dtype)  # t_hat of each positive (0 elsewhere)
+                norm = wbox.float().sum().clamp(min=1.0)
+            loss_iou = (self.iou_loss(pred, tgt) * wbox).sum() / norm
             cls_logits = cls_preds.reshape(-1, self.num_classes)
             if self.tal and self.tal_joint:
                 # joint score q = sigmoid(obj) * sigmoid(cls) vs the alignment target (0 on every negative), BCE in
@@ -455,7 +463,7 @@ class YOLOXHead(nn.Module):
                     logq = F.logsigmoid(obj_preds.reshape(-1, 1).float()) + F.logsigmoid(cls_logits.float())
                     log1mq = torch.log1p(-logq.exp().clamp(max=1.0 - 1e-6))
                     tq = cls_targets.float()
-                    loss_cls = -(tq * logq.clamp(min=-100) + (1.0 - tq) * log1mq).sum() / nfg
+                    loss_cls = -(tq * logq.clamp(min=-100) + (1.0 - tq) * log1mq).sum() / norm
                 loss_obj = loss_cls.new_zeros(())
             else:
                 loss_obj = (self.bcewithlog_loss(obj_preds.reshape(-1, 1), obj_targets)).sum() / nfg
@@ -466,7 +474,7 @@ class YOLOXHead(nn.Module):
             if self.use_l1:
                 opred = origin_preds.reshape(-1, 4)
                 loss_l1 = (self.l1_loss(opred, torch.where(fg4, l1_targets, opred.detach()))
-                           * fgf[:, None]).sum() / nfg
+                           * wbox[:, None]).sum() / norm
             else:
                 loss_l1 = 0.0
             reg_weight = 5.0

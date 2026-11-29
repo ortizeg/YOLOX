@@ -173,6 +173,54 @@ def test_joint_loss_matches_bruteforce_and_trains():
         assert any(float(x.abs().sum()) > 0 for x in g), name
 
 
+def test_weighted_losses_match_bruteforce():
+    """tal_weighted: loss_iou = 5 * sum(t_hat * IoU loss) / sum(t_hat), loss_cls = joint BCE / sum(t_hat), and the
+    L1 loss weighted the same way."""
+    C = 5
+    counts = [7, 3]
+    h = head(C=C, tal=True, tal_joint=True, tal_weighted=True)
+    h.use_l1 = True
+    got = capture_targets(h)
+    seen = {}
+    orig_losses = h.get_losses
+
+    def wrap(*a, **k):
+        seen["origin"] = a[6]
+        return orig_losses(*a, **k)
+    h.get_losses = wrap
+    h.host_label_counts = counts
+    out = h(feats(2, 256, 1), labels=make_labels(2, 20, C, 256, counts, 2), imgs=None)
+    cls_t, reg_t, _, fg, l1_t = (got["out"][i] for i in range(5))
+    bbox, obj, cls = got["args"][2].double(), got["args"][3].double(), got["args"][4].double()
+    w = cls_t.double().sum(-1)
+    assert float(w[~fg].abs().sum()) == 0.0 and float(w[fg].min()) >= 0 and float(w.max()) > 0
+    norm = w.sum().clamp(min=1)
+    pos = torch.nonzero(fg).squeeze(1)
+    il = h.iou_loss(bbox.reshape(-1, 4)[pos].float(), reg_t[pos].float()).double()
+    torch.testing.assert_close(torch.as_tensor(out[1]).double(), 5.0 * (w[pos] * il).sum() / norm, rtol=1e-4, atol=1e-5)
+    q = (torch.sigmoid(obj.reshape(-1, 1)) * torch.sigmoid(cls.reshape(-1, C))).clamp(max=1 - 1e-6)
+    ref = -(cls_t.double() * torch.log(q) + (1 - cls_t.double()) * torch.log1p(-q)).sum() / norm
+    torch.testing.assert_close(torch.as_tensor(out[3]).double(), ref, rtol=1e-4, atol=1e-5)
+    origin = torch.cat(seen["origin"], 1) if isinstance(seen["origin"], (list, tuple)) else seen["origin"]
+    l1 = (origin.reshape(-1, 4)[pos].double() - l1_t[pos].double()).abs().sum(-1)
+    torch.testing.assert_close(torch.as_tensor(out[4]).double(), (w[pos] * l1).sum() / norm, rtol=1e-4, atol=1e-5)
+    out[0].backward()
+    assert all(torch.isfinite(p.grad).all() for p in h.reg_preds.parameters())
+
+
+def test_weighted_needs_joint():
+    """tal_weighted only acts together with tal_joint: on its own the losses are those of plain TAL."""
+    C, counts = 5, [5, 2]
+    lab = make_labels(2, 20, C, 256, counts, 4)
+    a, b = head(C=C, tal=True), head(C=C, tal=True, tal_weighted=True)
+    a.host_label_counts = counts
+    b.host_label_counts = counts
+    xa = feats(2, 256, 4)
+    la, lb = a(xa, labels=lab, imgs=None), b(xa, labels=lab, imgs=None)
+    for x, y in zip(la, lb):
+        torch.testing.assert_close(torch.as_tensor(x), torch.as_tensor(y))
+
+
 def test_dual_head_with_tal_trains():
     C = 5
     h = head(C=C, tal=True, tal_joint=True)
@@ -187,10 +235,10 @@ def test_dual_head_with_tal_trains():
 
 def test_configure_head_tal():
     e = Exp()
-    e.merge(["tal", "1", "tal_topk", "10", "tal_beta", "4", "tal_joint", "1"])
+    e.merge(["tal", "1", "tal_topk", "10", "tal_beta", "4", "tal_joint", "1", "tal_weighted", "1"])
     h = YOLOXHead(5, width=0.25)
     changed = e.configure_head(h)
-    assert changed == {"tal": True, "tal_topk": 10, "tal_beta": 4.0, "tal_joint": True}
+    assert changed == {"tal": True, "tal_topk": 10, "tal_beta": 4.0, "tal_joint": True, "tal_weighted": True}
     assert e.configure_head(h) == {}
 
 
