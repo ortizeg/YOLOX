@@ -129,7 +129,7 @@ class Exp(BaseExp):
     dual_head = 0  # A: NMS-free one-to-one branch (eval with nmsthre 1.0 to score it without NMS)
     infer_o2o = 1  # A: eval/inference from the o2o branch (0: the o2m branch, with NMS)
     progloss = (0.8, 0.2, 0.1, 0.9)  # A: (o2m, o2o) loss weights at the start, then at the end of training
-    qfl_norm = 0  # E: with qfl_cls, rescale the focal weights to mean 1 over positives (base loss scale)
+    qfl_norm = 0  # E: with qfl_cls, rescale QFL so its value equals the plain BCE class loss (base loss scale)
     obj_rel_target = 0  # ranking: objectness target = IoU / best IoU of the gt's positives (instead of 1)
     tal = 0  # task-aligned assignment (TOOD) instead of SimOTA; tiny_px > 0 widens tiny gts' candidate region
     tal_topk = 13
