@@ -135,8 +135,9 @@ class Exp(BaseExp):
     tal_alpha = 1.0
     tal_beta = 6.0
     tal_joint = 0  # with tal: one joint score (obj * cls) trained against the alignment target
+    tal_weighted = 0  # with tal_joint: box loss weighted by t_hat, losses normalised by sum(t_hat)
     HEAD_OPTIONS = ("tiny_px", "tiny_min_k", "soft_cls_cost", "qfl_cls", "qfl_beta", "infer_o2o", "progloss",
-                    "obj_rel_target", "tal", "tal_topk", "tal_alpha", "tal_beta", "tal_joint")
+                    "obj_rel_target", "tal", "tal_topk", "tal_alpha", "tal_beta", "tal_joint", "tal_weighted")
 
     def configure_head(self, head):
         """Copy the head options onto any head that has them (exps build their own heads; the trainer calls this)."""
