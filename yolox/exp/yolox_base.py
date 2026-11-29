@@ -129,6 +129,7 @@ class Exp(BaseExp):
     dual_head = 0  # A: NMS-free one-to-one branch (eval with nmsthre 1.0 to score it without NMS)
     infer_o2o = 1  # A: eval/inference from the o2o branch (0: the o2m branch, with NMS)
     progloss = (0.8, 0.2, 0.1, 0.9)  # A: (o2m, o2o) loss weights at the start, then at the end of training
+    qfl_norm = 0  # E: with qfl_cls, rescale the focal weights to mean 1 over positives (base loss scale)
     obj_rel_target = 0  # ranking: objectness target = IoU / best IoU of the gt's positives (instead of 1)
     tal = 0  # task-aligned assignment (TOOD) instead of SimOTA; tiny_px > 0 widens tiny gts' candidate region
     tal_topk = 13
@@ -136,8 +137,8 @@ class Exp(BaseExp):
     tal_beta = 6.0
     tal_joint = 0  # with tal: one joint score (obj * cls) trained against the alignment target
     tal_weighted = 0  # with tal_joint: box loss weighted by t_hat, losses normalised by sum(t_hat)
-    HEAD_OPTIONS = ("tiny_px", "tiny_min_k", "soft_cls_cost", "qfl_cls", "qfl_beta", "infer_o2o", "progloss",
-                    "obj_rel_target", "tal", "tal_topk", "tal_alpha", "tal_beta", "tal_joint", "tal_weighted")
+    HEAD_OPTIONS = ("tiny_px", "tiny_min_k", "soft_cls_cost", "qfl_cls", "qfl_beta", "qfl_norm", "infer_o2o",
+                    "progloss", "obj_rel_target", "tal", "tal_topk", "tal_alpha", "tal_beta", "tal_joint", "tal_weighted")
 
     def configure_head(self, head):
         """Copy the head options onto any head that has them (exps build their own heads; the trainer calls this)."""

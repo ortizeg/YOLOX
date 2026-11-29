@@ -4,7 +4,8 @@ test_head_reference.py); here each option on its own:
 - Exp.configure_head copies the options onto the head with the head's types and reports what changed
 - soft_class_cost (E) equals a brute-force per-class BCE(p, one_hot * IoU) * |t - p|^2
 - soft_cls_cost (E) routes the class cost through soft_class_cost, and training stays finite
-- qfl_cls (E) gives loss_cls = sum over positives of BCE(logit, t) * |t - sigmoid(logit)|^beta / num_fg
+- qfl_cls (E) gives loss_cls = sum over positives of BCE(logit, t) * |t - sigmoid(logit)|^beta / num_fg; with
+  qfl_norm the focal weights are rescaled to mean 1 over the positives' class entries (base loss scale)
 - tiny_px (C) gives tiny gts at least tiny_min_k positives, never a non-candidate, and leaves other gts alone
 """
 
@@ -104,10 +105,11 @@ def test_soft_cls_cost_used_and_finite(monkeypatch):
     assert calls == [True]
 
 
+@pytest.mark.parametrize("norm", [False, True])
 @pytest.mark.parametrize("beta", [2.0, 1.0])
-def test_qfl_cls_loss(beta):
+def test_qfl_cls_loss(beta, norm):
     lab, xin = crowd(), feats(2, 320, 2)
-    h = head(qfl_cls=True, qfl_beta=beta)
+    h = head(qfl_cls=True, qfl_beta=beta, qfl_norm=norm)
     got = capture_targets(h)
     h.host_label_counts = [20, 6]
     # keep the raw class logits: output[:, :, 5:] of the decoded training output
@@ -121,7 +123,10 @@ def test_qfl_cls_loss(beta):
     out = h(xin, labels=lab, imgs=None)
     cls_t, fg, num_fg = got["out"][0], got["out"][3], got["out"][5]
     logit = seen["cls"]
-    per = F.binary_cross_entropy_with_logits(logit, cls_t, reduction="none") * (cls_t - logit.sigmoid()).abs() ** beta
+    m = (cls_t - logit.sigmoid()).abs() ** beta
+    if norm:  # qfl_norm: focal weights rescaled to mean 1 over the positives' class entries
+        m = m / m[fg].mean()
+    per = F.binary_cross_entropy_with_logits(logit, cls_t, reduction="none") * m
     expect = (per * fg[:, None].float()).sum() / num_fg.clamp(min=1).float()
     torch.testing.assert_close(out[3], expect, rtol=1e-5, atol=1e-7)
 
